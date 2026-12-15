@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+dist/
+*.app/
+*.zip
+*.dSYM/
+*.log
+.env*
+pending.json
