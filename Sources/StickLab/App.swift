@@ -6,6 +6,12 @@ final class Model: ObservableObject {
   let monitor = Monitor()
   let worker = DispatchQueue(label: "StickLab.features")
   var device: IOHIDDevice?
+  @Published var pad: Pad?
+  /// Calibration read from the connected Pro Controller.
+  @Published var pro: ProCalibration?
+  var proID: Data?
+  /// First user area StickLab replaced on this Pro Controller, kept for restoring.
+  @Published var original: [UInt8]?
   var session = UUID()
   var raw = StickReading()
   @Published var display = StickReading()
@@ -15,7 +21,7 @@ final class Model: ObservableObject {
   @Published var blocked = false
   @Published var range = false
   @Published var snapshot: [UInt8]?
-  @Published var message = "Anslut en DualSense med en USB-datakabel."
+  @Published var message = Monitor.hint
   @Published var confirm = false
   @Published var phrase = ""
   @Published var pending: Receipt?
@@ -26,13 +32,18 @@ final class Model: ObservableObject {
 
   init() {
     restorePending()
-    monitor.change = { [weak self] dev, hint in
+    monitor.change = { [weak self] dev, kind, hint in
       guard let self else { return }
-      let interrupted = busy || range || blocked
+      // A Pro Controller keeps no temporary state, so only an interrupted write is uncertain.
+      let interrupted = busy || (range && pad == .dualSense) || blocked
       restarted = false
       session = UUID()
       device = dev
-      raw = StickReading()
+      pad = kind
+      pro = nil
+      proID = nil
+      original = nil
+      raw = StickReading(kind ?? .dualSense)
       snapshot = nil
       confirm = false
       phrase = ""
@@ -41,6 +52,7 @@ final class Model: ObservableObject {
       message = dev == nil ? hint : "Släpp båda spakarna och låt dem vila."
       if pending != nil && dev != nil { message = "Permanent lagring är ännu inte verifierad." }
       refresh()
+      if kind == .switchPro && dev != nil { load() }
     }
     monitor.input = { [weak self] data in
       guard let self else { return }
@@ -67,6 +79,7 @@ final class Model: ObservableObject {
   }
   func ready(_ op: CalibrationAction) -> Bool {
     guard pending == nil, device != nil, !blocked, raw.stable(now) else { return false }
+    if pad == .switchPro && pro == nil { return false }
     switch op {
     case .center, .beginRange: return !range
     case .endRange: return range && raw.complete
@@ -74,6 +87,7 @@ final class Model: ObservableObject {
   }
   func run(_ op: CalibrationAction) {
     guard !busy, ready(op), let device else { return }
+    if pad == .switchPro { return preview(op) }
     busy = true
     let token = session
     message = "Vänta. Rör inte spakarna och behåll USB-kabeln ansluten."
@@ -115,6 +129,7 @@ struct Dial: View {
   var body: some View {
     let x = reading.axes[2 * index]
     let y = reading.axes[2 * index + 1]
+    let p = reading.position(index)
     let color: Color = index == 0 ? .teal : .indigo
     VStack(spacing: 12) {
       HStack {
@@ -152,7 +167,7 @@ struct Dial: View {
         }
         if live {
           let point = CGPoint(
-            x: m + (Double(x) - 127.5) * r / 127.5, y: m + (Double(y) - 127.5) * r / 127.5)
+            x: m + min(max(p.x, -1.05), 1.05) * r, y: m + min(max(p.y, -1.05), 1.05) * r)
           var vector = Path()
           vector.move(to: origin)
           vector.addLine(to: point)
@@ -162,7 +177,11 @@ struct Dial: View {
             with: .color(color))
         }
       }.frame(width: 210, height: 210)
-      Text(live ? String(format: "X  %3d      Y  %3d", x, y) : "X   —      Y   —").font(
+      Text(
+        live
+          ? String(format: reading.pad == .dualSense ? "X  %3d      Y  %3d" : "X  %4d    Y  %4d", x, y)
+          : "X   —      Y   —"
+      ).font(
         .system(.body, design: .monospaced))
     }.padding(16).background(.background, in: RoundedRectangle(cornerRadius: 16))
   }
@@ -176,7 +195,7 @@ struct Dashboard: View {
         Label("StickLab", systemImage: "gamecontroller.fill").font(.title.bold())
         Spacer()
         Circle().fill(model.live ? .green : .secondary).frame(width: 8, height: 8)
-        Text(model.live ? "DualSense  ·  USB" : "Ingen USB-data").font(.headline)
+        Text(model.live ? "\(model.pad?.name ?? "")  ·  USB" : "Ingen USB-data").font(.headline)
       }
       HStack(spacing: 16) {
         ForEach(0..<2) { i in
@@ -184,18 +203,26 @@ struct Dashboard: View {
         }
       }
       HStack {
-        Text("Råvärden 0–255   ·   Mittpunkt 127–128")
+        Text(
+          model.pad == .switchPro
+            ? "Råvärden 0–4095   ·   Ritat med aktiv kalibrering"
+            : "Råvärden 0–255   ·   Mittpunkt 127–128")
         Spacer()
         Text(model.stable ? "Stabilt viloläge" : "Väntar på viloläge")
       }.foregroundStyle(.secondary)
       Divider()
       HStack {
-        Text("Temporär kalibrering").font(.headline)
+        Text(model.pad == .switchPro ? "Förhandsvisa kalibrering" : "Temporär kalibrering")
+          .font(.headline)
         Spacer()
         if model.busy { ProgressView().controlSize(.small) }
         if model.range {
           Button("Avbryt") {
-            model.fail("Mätningen stoppades lokalt. Inget slutkommando skickades.")
+            if model.pad == .switchPro {
+              model.stopRange()
+            } else {
+              model.fail("Mätningen stoppades lokalt. Inget slutkommando skickades.")
+            }
           }.disabled(model.busy)
           Button("Slutför omfång") { model.run(.endRange) }
             .disabled(!model.stable || !model.display.complete || model.busy)
@@ -207,24 +234,35 @@ struct Dashboard: View {
         model.pending != nil || model.blocked || model.busy || (!model.range && !model.stable))
       Text(
         model.message
-          + (model.blocked ? " Koppla ur USB, stäng av kontrollen helt och anslut igen." : "")
+          + (!model.blocked
+            ? ""
+            : model.pad == .switchPro
+              ? " Koppla ur USB-kabeln och anslut igen."
+              : " Koppla ur USB, stäng av kontrollen helt och anslut igen.")
       )
       .foregroundStyle(model.blocked ? Color.orange : .primary)
       .fixedSize(horizontal: false, vertical: true).frame(minHeight: 38, alignment: .topLeading)
       Divider()
-      if model.pending != nil {
+      if let receipt = model.pending {
+        let pro = receipt.pad == .switchPro
         VStack(alignment: .leading, spacing: 10) {
-          Label("Verifiering efter omstart", systemImage: "lock.shield").font(.headline)
+          Label(pro ? "Verifiering efter ny anslutning" : "Verifiering efter omstart", systemImage: "lock.shield").font(.headline)
           Text(
-            "Koppla ur USB, stäng av kontrollen helt och anslut den igen. Enbart ny USB-anslutning räcker inte."
+            pro
+              ? "Koppla ur USB-kabeln och anslut samma Pro Controller igen."
+              : "Koppla ur USB, stäng av kontrollen helt och anslut den igen. Enbart ny USB-anslutning räcker inte."
           ).fixedSize(horizontal: false, vertical: true)
           HStack {
-            Toggle("Jag har stängt av kontrollen helt", isOn: $model.restarted)
-              .disabled(!model.reconnected || model.busy)
+            if !pro {
+              Toggle("Jag har stängt av kontrollen helt", isOn: $model.restarted)
+                .disabled(!model.reconnected || model.busy)
+            }
             Spacer()
             Button("Avbryt…") { model.discard = true }.disabled(model.busy)
             Button("Verifiera") { model.verifyRestart() }
-              .disabled(!model.reconnected || !model.restarted || model.busy || !model.live)
+              .disabled(
+                !model.reconnected || !(model.restarted || pro) || model.pad != receipt.pad
+                  || model.busy || !model.live)
           }
         }.alert("Avbryta verifieringen?", isPresented: $model.discard) {
           Button("Behåll underlaget", role: .cancel) {}
@@ -238,9 +276,22 @@ struct Dashboard: View {
         HStack {
           VStack(alignment: .leading, spacing: 4) {
             Text("Permanent lagring").font(.headline)
-            Text("Alla aktuella ändringar sparas i kontrollens minne.").foregroundStyle(.secondary)
+            Text(
+              model.pad == .switchPro
+                ? "Skriver endast användarkalibreringen. Fabriksdata ändras aldrig."
+                : "Alla aktuella ändringar sparas i kontrollens minne."
+            ).foregroundStyle(.secondary)
           }
           Spacer()
+          if model.pad == .switchPro, let pro = model.pro {
+            if let original = model.original, original != pro.user {
+              Button("Original") { model.show(original, "Förhandsvisar kalibreringen före StickLab.") }
+                .disabled(model.busy || model.range)
+            }
+            Button("Fabriksvärden") {
+              model.show(ProCalibration.cleared, "Förhandsvisar fabrikskalibreringen.")
+            }.disabled(pro.user == ProCalibration.cleared || model.busy || model.range)
+          }
           Button("Spara permanent…") {
             model.phrase = ""
             model.confirm = true
@@ -254,7 +305,9 @@ struct Dashboard: View {
         VStack(alignment: .leading, spacing: 16) {
           Text("Spara i kontrollens minne?").font(.title2.bold())
           Text(
-            "Experimentell funktion. Fel värden kan bli bestående. Det finns ingen automatisk återställning. Kontrollera båda spakarna först. Stäng andra kontrollverktyg och behåll kabeln ansluten."
+            model.pad == .switchPro
+              ? "Experimentell funktion. Användarkalibreringen i kontrollens minne skrivs över och används av Switch och andra värdar. Fabriksvärdena går att återställa. Kontrollera båda spakarna först. Stäng andra kontrollverktyg och behåll kabeln ansluten."
+              : "Experimentell funktion. Fel värden kan bli bestående. Det finns ingen automatisk återställning. Kontrollera båda spakarna först. Stäng andra kontrollverktyg och behåll kabeln ansluten."
           )
           TextField("Skriv SPARA för att bekräfta", text: $model.phrase)
           HStack {
@@ -279,7 +332,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
       NSSound.beep()
       return .terminateCancel
     }
-    if model.range {
+    if model.range && model.pad == .dualSense {
       let alert = NSAlert()
       alert.messageText = "Omfångsmätningen pågår"
       alert.informativeText =

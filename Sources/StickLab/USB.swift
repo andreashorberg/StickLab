@@ -19,28 +19,92 @@ struct USB: FeatureIO {
   }
 }
 
+/// Pro Controller transport. Replies arrive through the monitor's input callback on the main
+/// run loop while a serial worker waits here, so this must never be called on the main thread.
+final class Replies: ReportIO {
+  private let lock = NSLock()
+  private var device: IOHIDDevice?
+  private var waiter: (([UInt8]) -> Bool, DispatchSemaphore)?
+  private var reply: [UInt8]?
+  func attach(_ device: IOHIDDevice?) {
+    lock.lock()
+    self.device = device
+    lock.unlock()
+  }
+  func offer(_ bytes: [UInt8]) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard reply == nil, let waiter, waiter.0(bytes) else { return }
+    reply = bytes
+    waiter.1.signal()
+  }
+  func send(_ report: [UInt8]) throws {
+    lock.lock()
+    let device = device
+    lock.unlock()
+    guard let device else { throw Fault("Kontrollen är inte ansluten.") }
+    let status = IOHIDDeviceSetReport(
+      device, kIOHIDReportTypeOutput, CFIndex(report[0]), report, report.count)
+    guard status == 0 else {
+      throw Fault(String(format: "OUT %02X • %08X", report[0], status))
+    }
+  }
+  func exchange(_ report: [UInt8], match: @escaping ([UInt8]) -> Bool) throws -> [UInt8] {
+    precondition(!Thread.isMainThread)
+    let done = DispatchSemaphore(value: 0)
+    lock.lock()
+    waiter = (match, done)
+    reply = nil
+    lock.unlock()
+    defer {
+      lock.lock()
+      waiter = nil
+      lock.unlock()
+    }
+    try send(report)
+    guard done.wait(timeout: .now() + 0.5) == .success, let reply else {
+      throw Fault("Inget svar från kontrollen.")
+    }
+    return reply
+  }
+}
+
 // Scheduled exclusively on the main run loop. No device selection by order.
 final class Monitor {
   let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
-  private var devices: [UInt: IOHIDDevice] = [:]
-  var change: (IOHIDDevice?, String) -> Void = { _, _ in }
+  let replies = Replies()
+  private var devices: [UInt: (IOHIDDevice, Pad)] = [:]
+  var change: (IOHIDDevice?, Pad?, String) -> Void = { _, _, _ in }
   var input: ([UInt8]) -> Void = { _ in }
+  static let hint = "Anslut en DualSense eller Pro Controller med en USB-datakabel."
   private func update(_ device: IOHIDDevice, added: Bool) {
-    devices[UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())] = added ? device : nil
-    change(
-      devices.count == 1 ? devices.values.first : nil,
-      devices.count > 1
-        ? "Anslut endast en DualSense." : "Anslut en DualSense med en USB-datakabel.")
+    let key = UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+    func int(_ k: String) -> Int { IOHIDDeviceGetProperty(device, k as CFString) as? Int ?? 0 }
+    let transport = IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String
+    if added {
+      guard
+        let pad = Pad.match(
+          vendor: int(kIOHIDVendorIDKey), product: int(kIOHIDProductIDKey), transport: transport)
+      else { return }
+      devices[key] = (device, pad)
+    } else {
+      devices[key] = nil
+    }
+    let only = devices.count == 1 ? devices.values.first : nil
+    replies.attach(only?.0)
+    change(only?.0, only?.1, devices.count > 1 ? "Anslut endast en kontroll." : Self.hint)
   }
   static func instance(_ context: UnsafeMutableRawPointer?) -> Monitor {
     Unmanaged<Monitor>.fromOpaque(context!).takeUnretainedValue()
   }
   func start() {
-    let match: [String: Any] = [
-      "VendorID": 0x054c, "ProductID": 0x0ce6, "Transport": "USB",
-      "PrimaryUsagePage": 1, "PrimaryUsage": 5,
-    ]
-    IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+    let match = Pad.allCases.map {
+      [
+        "VendorID": $0.vendor, "ProductID": $0.product, "Transport": "USB",
+        "PrimaryUsagePage": 1, "PrimaryUsage": $0.usage,
+      ] as [String: Any]
+    }
+    IOHIDManagerSetDeviceMatchingMultiple(manager, match as CFArray)
     let context = Unmanaged.passUnretained(self).toOpaque()
     IOHIDManagerRegisterDeviceMatchingCallback(
       manager,
@@ -56,14 +120,19 @@ final class Monitor {
       manager,
       { ctx, result, sender, _, id, data, count in
         let monitor = Monitor.instance(ctx)
-        guard result == 0, id == 1, count == 64, let sender,
-          monitor.devices.count == 1, monitor.devices[UInt(bitPattern: sender)] != nil
+        guard result == 0, count == 64, let sender, monitor.devices.count == 1,
+          let (_, pad) = monitor.devices[UInt(bitPattern: sender)]
         else { return }
-        monitor.input(Array(UnsafeBufferPointer(start: data, count: count)))
+        let bytes = Array(UnsafeBufferPointer(start: data, count: count))
+        if id == pad.inputID {
+          monitor.input(bytes)
+        } else if pad == .switchPro {
+          monitor.replies.offer(bytes)
+        }
       }, context)
     IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
     let status = IOHIDManagerOpen(manager, 0)
-    if status != 0 { change(nil, String(format: "Kan inte öppna HID • %08X", status)) }
+    if status != 0 { change(nil, nil, String(format: "Kan inte öppna HID • %08X", status)) }
   }
   deinit {
     IOHIDManagerUnscheduleFromRunLoop(
@@ -76,9 +145,28 @@ func probe() -> Never {
   let monitor = Monitor()
   var measurement = StickReading()
   var count = 0
-  monitor.change = { dev, message in
-    guard let dev else {
+  monitor.change = { dev, pad, message in
+    guard let dev, let pad else {
       print(message)
+      return
+    }
+    measurement = StickReading(pad)
+    if pad == .switchPro {
+      // Replies arrive on the main run loop, so the exchange runs on another thread.
+      DispatchQueue.global().async {
+        let api = ProProtocol(monitor.replies)
+        do {
+          _ = try api.identity()
+          print("Pro Controller identity available, connection valid", connectionID(dev) != 0)
+          let cal = try api.calibration()
+          let hex = { (b: [UInt8]) in b.map { String(format: "%02X", $0) }.joined() }
+          print("Factory", hex(cal.factory), "User", hex(cal.user))
+          for (i, c) in cal.active.enumerated() {
+            print(i == 0 ? "Left" : "Right", "center", c.center, "above", c.above, "below", c.below)
+          }
+          DispatchQueue.main.async { measurement.calibration = cal.active }
+        } catch { print(error.localizedDescription) }
+      }
       return
     }
     do {
@@ -100,14 +188,18 @@ func probe() -> Never {
     } catch { print(error.localizedDescription) }
   }
   monitor.input = { bytes in
-    if bytes.first == 1 { count += 1 }
+    count += 1
     measurement.ingest(bytes, at: ProcessInfo.processInfo.systemUptime, tracking: false)
   }
   monitor.start()
   RunLoop.main.run(until: Date().addingTimeInterval(3))
+  let now = ProcessInfo.processInfo.systemUptime
+  let plotted = (0..<2).map { measurement.position($0) }.map {
+    String(format: "(%+.2f, %+.2f)", $0.x, $0.y)
+  }
   print(
-    "USB reports", count, "LX LY RX RY", measurement.axes, "stable",
-    measurement.stable(ProcessInfo.processInfo.systemUptime))
+    "USB reports", count, "LX LY RX RY", measurement.axes, "plotted", plotted, "stable",
+    measurement.stable(now))
   exit(count > 0 ? 0 : 1)
 }
 
