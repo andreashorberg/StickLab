@@ -17,6 +17,8 @@ final class Model: ObservableObject {
   @Published var display = StickReading()
   @Published var live = false
   @Published var stable = false
+  /// Calibration may start: both sticks at rest on DualSense, at least one on Pro Controller.
+  @Published var settled = false
   @Published var busy = false
   @Published var blocked = false
   @Published var range = false
@@ -69,6 +71,7 @@ final class Model: ObservableObject {
   func refresh() {
     live = raw.fresh(now)
     stable = raw.stable(now)
+    settled = pad == .switchPro ? raw.resting(now).contains { $0 != nil } : stable
     display = raw
   }
   func fail(_ reason: String) {
@@ -78,8 +81,17 @@ final class Model: ObservableObject {
     message = reason
   }
   func ready(_ op: CalibrationAction) -> Bool {
-    guard pending == nil, device != nil, !blocked, raw.stable(now) else { return false }
-    if pad == .switchPro && pro == nil { return false }
+    guard pending == nil, device != nil, !blocked else { return false }
+    // The Pro Controller is calibrated by the app, so only centering needs sticks at rest.
+    if pad == .switchPro {
+      guard pro != nil else { return false }
+      switch op {
+      case .center: return !range && raw.resting(now).contains { $0 != nil }
+      case .beginRange: return !range
+      case .endRange: return range && raw.complete
+      }
+    }
+    guard raw.stable(now) else { return false }
     switch op {
     case .center, .beginRange: return !range
     case .endRange: return range && raw.complete
@@ -208,7 +220,10 @@ struct Dashboard: View {
             ? "Råvärden 0–4095   ·   Ritat med aktiv kalibrering"
             : "Råvärden 0–255   ·   Mittpunkt 127–128")
         Spacer()
-        Text(model.stable ? "Stabilt viloläge" : "Väntar på viloläge")
+        Text(
+          model.stable
+            ? "Stabilt viloläge"
+            : model.settled ? "En spak i viloläge" : "Väntar på viloläge")
       }.foregroundStyle(.secondary)
       Divider()
       HStack {
@@ -225,13 +240,14 @@ struct Dashboard: View {
             }
           }.disabled(model.busy)
           Button("Slutför omfång") { model.run(.endRange) }
-            .disabled(!model.stable || !model.display.complete || model.busy)
+            .disabled(
+              (model.pad == .dualSense && !model.stable) || !model.display.complete || model.busy)
         } else {
-          Button("Kalibrera centrum") { model.run(.center) }
+          Button("Kalibrera centrum") { model.run(.center) }.disabled(!model.settled)
           Button("Starta omfång") { model.run(.beginRange) }
+            .disabled(model.pad == .dualSense && !model.stable)
         }
-      }.disabled(
-        model.pending != nil || model.blocked || model.busy || (!model.range && !model.stable))
+      }.disabled(model.pending != nil || model.blocked || model.busy || (model.pad == .switchPro && model.pro == nil))
       Text(
         model.message
           + (!model.blocked
@@ -297,7 +313,8 @@ struct Dashboard: View {
             model.confirm = true
           }
           .disabled(
-            model.snapshot == nil || !model.stable || model.busy || model.blocked || model.range)
+            model.snapshot == nil || (model.pad == .dualSense && !model.stable) || model.busy
+              || model.blocked || model.range)
         }
       }
     }.padding(24).frame(width: 690)
@@ -318,7 +335,7 @@ struct Dashboard: View {
                 model.confirm = false
                 model.save(data)
               }
-            }.disabled(model.phrase != "SPARA" || !model.stable)
+            }.disabled(model.phrase != "SPARA" || (model.pad == .dualSense && !model.stable))
           }
         }.padding(24).frame(width: 440)
       }

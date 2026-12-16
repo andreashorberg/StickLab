@@ -32,11 +32,13 @@ public struct StickReading {
     (scaled(2 * stick, axes[2 * stick]), scaled(2 * stick + 1, axes[2 * stick + 1]))
   }
 
-  public func stable(_ now: Double) -> Bool {
+  public func stable(_ now: Double) -> Bool { settled(now, axes: axes.indices) }
+
+  private func settled(_ now: Double, axes range: Range<Int>) -> Bool {
     guard fresh(now), let first = history.first, now - first.0 >= 0.65, history.count >= 12 else {
       return false
     }
-    return axes.indices.allSatisfy { i in
+    return range.allSatisfy { i in
       let a = history.map { $0.1[i] }
       switch pad {
       case .dualSense: return a.max()! - a.min()! <= 6 && a.min()! >= 96 && a.max()! <= 159
@@ -46,11 +48,14 @@ public struct StickReading {
       }
     }
   }
-  /// Mean resting axes over the stability window.
-  public func rest(_ now: Double) -> [Int]? {
-    guard stable(now) else { return nil }
-    return axes.indices.map { i in
-      Int((Double(history.map { $0.1[i] }.reduce(0, +)) / Double(history.count)).rounded())
+  /// Per stick: the mean resting axes over the stability window, or nil if that stick is not at rest.
+  /// A worn stick fails on its own without blocking the other one.
+  public func resting(_ now: Double) -> [[Int]?] {
+    (0..<2).map { s in
+      guard settled(now, axes: 2 * s..<2 * s + 2) else { return nil }
+      return (2 * s..<2 * s + 2).map { i in
+        Int((Double(history.map { $0.1[i] }.reduce(0, +)) / Double(history.count)).rounded())
+      }
     }
   }
   public var complete: Bool { sectors.allSatisfy { $0.count == 16 } }

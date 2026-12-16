@@ -131,9 +131,35 @@ final class ProTests: XCTestCase {
       r.ingest(report([2100 + wobble, 1985, 2080, 2050 + wobble]), at: 1 + Double(i) / 25, tracking: false)
     }
     XCTAssertTrue(r.stable(1.81))
-    XCTAssertEqual(try XCTUnwrap(r.rest(1.81)), [2102, 1985, 2080, 2052])
+    XCTAssertEqual(r.resting(1.81).compactMap { $0 }, [[2102, 1985], [2080, 2052]])
     r.ingest(report([2063 + 500, 1985, 2080, 2102]), at: 1.84, tracking: false)
     XCTAssertFalse(r.stable(1.84), "a third of the range away from center is not at rest")
+    XCTAssertNil(r.resting(1.84)[0])
+    XCTAssertNotNil(r.resting(1.84)[1], "the right stick is still at rest")
+  }
+
+  func testWornStickDoesNotBlockTheOther() {
+    // Modeled on a physical controller: left X rests 17 % left, right stick rests low and wanders.
+    var r = StickReading(.switchPro, calibration: [left, right])
+    for i in 0...20 {
+      let wander = i % 2 == 0 ? 55 : -55
+      r.ingest(report([1784 + i % 3, 1936, 1740 + wander, 1690 + wander]), at: Double(i) / 25, tracking: false)
+    }
+    XCTAssertFalse(r.stable(0.81))
+    let rest = r.resting(0.81)
+    XCTAssertEqual(rest[0], [1785, 1936])
+    XCTAssertNil(rest[1])
+    let cal = StickCal.centered([left, right], rest: rest)
+    XCTAssertEqual(cal[0].center, [1785, 1936])
+    XCTAssertEqual(cal[1], right)
+    XCTAssertTrue(cal.allSatisfy(\.plausible))
+    // Only the left half changes. The right half stays erased, so the right stick keeps factory data.
+    let stored = try! ProCalibration(factory: factoryBytes, user: ProCalibration.cleared)
+    let area = stored.userArea(cal)
+    XCTAssertEqual(Array(area[0..<2]), ProCalibration.magic)
+    XCTAssertEqual(Array(area[11...]), Array(repeating: 0xFF, count: 11))
+    XCTAssertEqual(try! stored.applying(area).active, cal)
+    XCTAssertEqual(stored.userArea(stored.active), ProCalibration.cleared)
   }
 
   func testProCoverageAndProposal() throws {
@@ -155,9 +181,10 @@ final class ProTests: XCTestCase {
     // Untouched extremes are rejected rather than written.
     XCTAssertFalse(
       StickCal.ranged([left, right], low: StickReading().low, high: StickReading().high)[0].plausible)
-    let centered = StickCal.centered([left, right], rest: [2000, 2010, 2090, 2095])
+    let centered = StickCal.centered([left, right], rest: [[2000, 2010], [2090, 2095]])
     XCTAssertEqual(centered[0], StickCal(center: [2000, 2010], above: left.above, below: left.below))
     XCTAssertEqual(centered[1].center, [2090, 2095])
+    XCTAssertEqual(StickCal.centered([left, right], rest: [[2000, 2010], nil])[1], right)
   }
 
   func testReadIdentityAndCalibration() throws {

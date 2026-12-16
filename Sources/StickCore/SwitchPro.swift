@@ -54,10 +54,11 @@ public struct StickCal: Equatable, Codable {
   }
 
   /// New centers from the resting mean, keeping each distance to the extremes.
-  public static func centered(_ cal: [StickCal], rest: [Int]) -> [StickCal] {
+  /// A stick without a resting mean keeps its calibration.
+  public static func centered(_ cal: [StickCal], rest: [[Int]?]) -> [StickCal] {
     (0..<2).map { s in
       var c = cal[s]
-      c.center = [rest[2 * s], rest[2 * s + 1]]
+      if let r = rest[s] { c.center = r }
       return c
     }
   }
@@ -109,6 +110,11 @@ public struct ProCalibration: Equatable {
 
   public static func userArea(_ cal: [StickCal]) -> [UInt8] {
     magic + cal[0].bytes(left: true) + magic + cal[1].bytes(left: false)
+  }
+  /// The user area for `cal`, keeping the stored half of every stick whose calibration is unchanged.
+  public func userArea(_ cal: [StickCal]) -> [UInt8] {
+    let fresh = Self.userArea(cal)
+    return (0..<2).flatMap { s in Array((cal[s] == active[s] ? user : fresh)[s * 11..<s * 11 + 11]) }
   }
   /// Each 11-byte half is either erased or carries the magic and plausible values.
   public static func valid(_ area: [UInt8]) -> Bool {

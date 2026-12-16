@@ -20,7 +20,9 @@ extension Model {
   }
 
   private func readyToSave(_ data: [UInt8]) -> Bool {
-    ready(.center) && snapshot == data && data.count == pad?.snapshotSize
+    // A Pro Controller save does not sample the sticks, so it needs no rest.
+    (pad == .switchPro ? ready(.beginRange) : ready(.center)) && snapshot == data
+      && data.count == pad?.snapshotSize
   }
 
   func save(_ data: [UInt8]) {

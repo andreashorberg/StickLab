@@ -37,21 +37,26 @@ extension Model {
       message = "Rulla båda spakarna långsamt längs hela kanten flera varv. Släpp dem sedan."
       return
     case .center:
-      guard let rest = raw.rest(now) else { return }
-      propose(StickCal.centered(raw.calibration, rest: rest), pro)
+      let rest = raw.resting(now)
+      guard rest.contains(where: { $0 != nil }) else { return }
+      let names = ["Vänster", "Höger"]
+      let note = (0..<2).filter { rest[$0] == nil }.map {
+        " \(names[$0]) spak vilar inte stilla nära mitten och lämnades oförändrad. Det tyder på slitage som kalibrering inte kan rätta."
+      }.joined()
+      propose(StickCal.centered(raw.calibration, rest: rest), pro, note)
     case .endRange:
-      propose(StickCal.ranged(raw.calibration, low: raw.low, high: raw.high), pro)
+      propose(StickCal.ranged(raw.calibration, low: raw.low, high: raw.high), pro, "")
     }
   }
 
-  private func propose(_ cal: [StickCal], _ pro: ProCalibration) {
+  private func propose(_ cal: [StickCal], _ pro: ProCalibration, _ note: String) {
     range = false
     raw.clear()
     guard cal.allSatisfy(\.plausible) else {
       message = "Mätningen gav orimliga värden och förkastades. Försök igen."
       return
     }
-    show(ProCalibration.userArea(cal), "Förhandsvisning klar.")
+    show(pro.userArea(cal), "Förhandsvisning klar." + note)
   }
 
   /// Plots the sticks as the host would with this user area. Nothing is written.
