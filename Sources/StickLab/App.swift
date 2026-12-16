@@ -9,7 +9,6 @@ final class Model: ObservableObject {
   @Published var pad: Pad?
   /// Calibration read from the connected Pro Controller.
   @Published var pro: ProCalibration?
-  var proID: Data?
   /// First user area StickLab replaced on this Pro Controller, kept for restoring.
   @Published var original: [UInt8]?
   var session = UUID()
@@ -43,7 +42,6 @@ final class Model: ObservableObject {
       device = dev
       pad = kind
       pro = nil
-      proID = nil
       original = nil
       raw = StickReading(kind ?? .dualSense)
       snapshot = nil

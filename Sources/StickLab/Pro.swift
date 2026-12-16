@@ -18,7 +18,6 @@ extension Model {
         case .failure(let error): fail("Kalibreringen kunde inte läsas. " + error.localizedDescription)
         case .success(let (id, cal)):
           pro = cal
-          proID = id
           original = Self.original(id)
           raw.calibration = cal.active
           raw.clear()
