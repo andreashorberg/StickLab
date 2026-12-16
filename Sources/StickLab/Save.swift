@@ -20,7 +20,9 @@ extension Model {
   }
 
   private func readyToSave(_ data: [UInt8]) -> Bool {
-    ready(.center) && snapshot == data && data.count == 24
+    // A Pro Controller save does not sample the sticks, so it needs no rest.
+    (pad == .switchPro ? ready(.beginRange) : ready(.center)) && snapshot == data
+      && data.count == pad?.snapshotSize
   }
 
   func save(_ data: [UInt8]) {
@@ -28,12 +30,11 @@ extension Model {
     let token = session
     busy = true
     message = "Kontrollerar värden och skrivskydd. Låt USB-kabeln sitta kvar."
+    let kind = pad
+    let replies = monitor.replies
     worker.async { [self] in
-      let api = DeviceProtocol(USB(device: device))
       let result = Result {
-        try api.save(
-          data, connection: connectionID(device),
-          ready: {
+        let ready = {
             // A closing sheet can briefly stall main-run-loop HID delivery.
             // Wait for fresh stable samples before sending any save command.
             for _ in 0..<20 {
@@ -45,13 +46,19 @@ extension Model {
               Thread.sleep(forTimeInterval: 0.05)
             }
             return false
-          },
-          prepare: { receipt in
+          }
+        let prepare = { (receipt: Receipt) in
             guard !FileManager.default.fileExists(atPath: Self.receiptURL.path) else {
               throw Fault("En tidigare verifiering återstår.")
             }
+            if kind == .switchPro { try Self.keepOriginal(receipt) }
             try receipt.store(at: Self.receiptURL)
-          })
+          }
+        return kind == .switchPro
+          ? try ProProtocol(replies).save(
+            data, connection: connectionID(device), ready: ready, prepare: prepare)
+          : try DeviceProtocol(USB(device: device)).save(
+            data, connection: connectionID(device), ready: ready, prepare: prepare)
       }
       DispatchQueue.main.async { [self] in
         busy = false
@@ -66,6 +73,10 @@ extension Model {
         case .success(let status):
           snapshot = nil
           switch status {
+          case .awaitingRestart(let unusual) where kind == .switchPro:
+            message =
+              (unusual ? "Oklart direktsvar. " : "")
+              + "22 av 22 byte matchar vid återläsning. Koppla ur USB-kabeln och anslut igen för att verifiera."
           case .awaitingRestart(let unusual):
             message =
               (unusual ? "Oklart direktsvar. " : "")
@@ -74,6 +85,10 @@ extension Model {
             message = "Varning! Minnet kan vara upplåst. Skrivskyddet kunde inte bekräftas."
           case .unreadable:
             message = "Skrivskyddet är aktivt. Kalibreringen kunde inte läsas tillbaka."
+          case .mismatch where kind == .switchPro:
+            message = "Kontrollens minne avviker från det som skulle sparas. Inget nytt skrivförsök görs."
+          case .unreadable where kind == .switchPro:
+            message = "Kalibreringen kunde inte läsas tillbaka efter skrivningen."
           case .mismatch:
             message = "Skrivskyddet är aktivt men kalibreringsvärdena avviker."
           }
@@ -83,19 +98,28 @@ extension Model {
   }
 
   func verifyRestart() {
-    guard !busy, let device, let receipt = pending, reconnected, restarted else { return }
+    guard !busy, let device, let receipt = pending, reconnected, pad == receipt.pad,
+      restarted || receipt.pad == .switchPro
+    else { return }
     busy = true
     let token = session
+    let replies = monitor.replies
     message = "Läser kontrollens identitet, skrivskydd och kalibrering…"
     worker.async { [self] in
       let result = Result {
-        try DeviceProtocol(USB(device: device)).verify(
-          receipt, connection: connectionID(device), restarted: true)
+        receipt.pad == .switchPro
+          ? try ProProtocol(replies).verify(receipt, connection: connectionID(device))
+          : try DeviceProtocol(USB(device: device)).verify(
+            receipt, connection: connectionID(device), restarted: true)
       }
       DispatchQueue.main.async { [self] in
         busy = false
         guard token == session else { return }
         switch result {
+        case .success where receipt.pad == .switchPro:
+          clearReceipt(
+            "Permanent kalibrering verifierad efter ny anslutning. Samma kontroll och 22 av 22 byte matchar."
+          )
         case .success:
           clearReceipt(
             "Permanent kalibrering verifierad efter omstart. Samma kontroll, aktivt skrivskydd och 24 av 24 byte matchar."

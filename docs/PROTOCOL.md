@@ -1,5 +1,7 @@
 # DualSense USB protocol notes
 
+For the Switch Pro Controller, see [Switch Pro Controller USB protocol notes](SWITCH_PRO.md).
+
 These are implementation notes for the standard USB DualSense. Sony has not endorsed this protocol. Do not send feature reports to an unknown controller. Only the regular USB gamepad interface is in scope.
 
 ## Framing
